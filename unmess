@@ -1,0 +1,571 @@
+#!/usr/bin/perl
+# Unmess: sorts the loose files on a Mac, and puts them back if you ask.
+#
+#   perl unmess               open the page
+#   perl unmess --root DIR    treat DIR as the home folder (for trying it out)
+#   perl unmess --no-open     print the address, don't open a browser
+#
+# Uses only what ships with macOS. Nothing leaves this computer.
+use strict;
+use warnings;
+use Digest::SHA qw(sha1_hex);
+use Encode qw(decode encode);
+use Fcntl qw(:flock);
+use File::Path qw(make_path remove_tree);
+use File::Temp qw(tempdir);
+use IO::Handle;
+use IO::Socket::INET;
+use JSON::PP;
+use POSIX qw(WNOHANG);
+
+my ($ROOT, $OPEN) = ($ENV{HOME}, 1);
+while (@ARGV) {
+    my $arg = shift @ARGV;
+    if    ($arg eq '--root')    { $ROOT = shift @ARGV // die "--root needs a folder\n" }
+    elsif ($arg eq '--no-open') { $OPEN = 0 }
+    else                        { die "Unknown option: $arg\n" }
+}
+$ROOT =~ s{(?<=.)/+$}{};
+die "Not a folder: $ROOT\n" unless -d $ROOT;
+
+my @PLACES  = qw(Desktop Downloads Documents);
+my $HISTORY = "$ROOT/Library/Application Support/Unmess";
+my $JSON    = JSON::PP->new->utf8->canonical;
+
+my %TYPES = (
+    'Images'        => 'png jpg jpeg heic heif gif webp tif tiff bmp svg avif raw dng cr2 cr3 nef arw',
+    'Videos'        => 'mov mp4 m4v avi mkv webm mpg mpeg 3gp',
+    'Audio'         => 'mp3 m4a wav aac flac aif aiff ogg opus',
+    'PDFs'          => 'pdf',
+    'Documents'     => 'doc docx pages txt rtf md odt epub',
+    'Spreadsheets'  => 'xls xlsx csv tsv numbers ods',
+    'Presentations' => 'ppt pptx key odp',
+    'Design'        => 'psd ai sketch fig indd xd eps',
+    'Archives'      => 'zip rar 7z gz tgz tar bz2 xz',
+    'Installers'    => 'dmg pkg ipa iso',
+);
+my @CATEGORIES = ('Screenshots', 'Screen Recordings', 'Images', 'Videos', 'Audio', 'PDFs',
+    'Documents', 'Spreadsheets', 'Presentations', 'Design', 'Archives', 'Installers', 'Other');
+my %IS_CATEGORY = map { $_ => 1 } @CATEGORIES;
+my %BY_EXT;
+for my $cat (keys %TYPES) { $BY_EXT{$_} = $cat for split ' ', $TYPES{$cat} }
+
+# ---- looking ---------------------------------------------------------------
+
+sub text { decode('UTF-8', $_[0]) }
+sub taken { -e $_[0] || -l $_[0] }
+
+sub category {
+    my ($dir, $name) = @_;
+    my ($stem, $ext) = $name =~ /^(.+)\.([^.]+)$/s or return '';
+    # A saved web page needs to stay beside its "_files" folder.
+    return '' if -d "$dir/${stem}_files";
+    my $cat = $BY_EXT{lc $ext} // return '';
+    if ($cat eq 'Images' || $cat eq 'Videos') {
+        my $captured = $cat eq 'Images' ? 'Screenshots' : 'Screen Recordings';
+        return $captured if $name =~ /^(?:Screen ?shot|Screen Recording|CleanShot)\b/i;
+        # macOS tags its own captures, whatever language the name is in.
+        return $captured
+            if quiet('/usr/bin/xattr', '-p', 'com.apple.metadata:kMDItemIsScreenCapture', "$dir/$name") == 0;
+    }
+    return $cat;
+}
+
+# Run a program with no output. Gives up after 8 seconds.
+sub quiet {
+    my @cmd = @_;
+    my $pid = fork // return -1;
+    if (!$pid) {
+        open STDIN,  '<', '/dev/null';
+        open STDOUT, '>', '/dev/null';
+        open STDERR, '>', '/dev/null';
+        alarm 8;
+        { no warnings 'exec'; exec { $cmd[0] } @cmd; }
+        POSIX::_exit(127);
+    }
+    waitpid $pid, 0;
+    return $?;
+}
+
+sub scan_place {
+    my ($place) = @_;
+    my $dir = "$ROOT/$place";
+    return { name => $place, files => [], note => 'Not found' } unless -d $dir;
+    opendir my $dh, $dir
+        or return { name => $place, files => [],
+            note => 'Terminal is not allowed to read this folder. Turn it on in System Settings > Privacy & Security > Files and Folders.' };
+    my @names = sort grep { !/^\./ } readdir $dh;
+    closedir $dh;
+    for my $marker (qw(.git package.json Makefile Cargo.toml pyproject.toml)) {
+        return { name => $place, files => [], note => 'Skipped: this folder is a code project' }
+            if -e "$dir/$marker";
+    }
+    my @files;
+    for my $name (@names) {
+        my $path = "$dir/$name";
+        next if -l $path || !-f $path;
+        next if $name eq "Icon\r";
+        my ($size, $mtime) = (stat _)[7, 9];
+        my $busy = $name =~ /\.(?:crdownload|download|part|partial|opdownload)$/i || time - $mtime < 10;
+        push @files, {
+            id    => sha1_hex($path),
+            place => $place,
+            name  => text($name),
+            size  => $size,
+            mtime => $mtime,
+            cat   => $busy ? '' : category($dir, $name),
+            busy  => $busy ? JSON::PP::true : JSON::PP::false,
+        };
+    }
+    return { name => $place, files => \@files };
+}
+
+sub scan {
+    my @places = map { scan_place($_) } @PLACES;
+    my @runs = runs();
+    my $last;
+    if (@runs) {
+        my $moves = grep { $_->{src} } read_run($runs[-1]);
+        $last = { files => $moves };
+    }
+    return { places => \@places, categories => \@CATEGORIES, last => $last };
+}
+
+# The page only ever sends ids, never paths. This turns ids back into files.
+sub by_id {
+    my %found;
+    for my $place (@PLACES) {
+        opendir my $dh, "$ROOT/$place" or next;
+        for my $name (readdir $dh) {
+            next if $name =~ /^\./;
+            my $path = "$ROOT/$place/$name";
+            $found{ sha1_hex($path) } = { path => $path, dir => "$ROOT/$place", name => $name };
+        }
+    }
+    return \%found;
+}
+
+# ---- moving ----------------------------------------------------------------
+
+# "a.pdf" becomes "a 2.pdf" if something already has the name.
+sub free_path {
+    my ($dir, $name) = @_;
+    return "$dir/$name" unless taken("$dir/$name");
+    my ($stem, $ext) = $name =~ /^(.+)(\.[^.]+)$/s ? ($1, $2) : ($name, '');
+    my $n = 2;
+    $n++ while taken("$dir/$stem $n$ext");
+    return "$dir/$stem $n$ext";
+}
+
+sub runs {
+    opendir my $dh, $HISTORY or return;
+    return map { "$HISTORY/$_" } sort grep { /^\d+\.jsonl$/ } readdir $dh;
+}
+
+sub read_run {
+    my ($file) = @_;
+    open my $fh, '<:raw', $file or die "Can't read the undo log: $!\n";
+    my @entries;
+    while (my $line = <$fh>) {
+        # The last line can be cut short by a crash. Its move never started.
+        my $entry = eval { $JSON->decode($line) } or next;
+        $_ = encode('UTF-8', $_) for values %$entry;
+        push @entries, $entry;
+    }
+    return @entries;
+}
+
+sub locked {
+    my ($work) = @_;
+    make_path($HISTORY);
+    open my $lock, '>', "$HISTORY/lock" or die "Can't write the undo log: $!\n";
+    flock $lock, LOCK_EX or die "Can't lock the undo log: $!\n";
+    return $work->();
+}
+
+sub sort_files {
+    my ($items) = @_;
+    my @prior = runs();
+    my $serial = @prior ? ($prior[-1] =~ /(\d+)\.jsonl$/)[0] + 1 : 1;
+    my $file = sprintf '%s/%06d.jsonl', $HISTORY, $serial;
+    open my $log, '>:raw', $file or die "Can't write the undo log: $!\n";
+    # Written to disk before the change it describes, so undo can't miss one.
+    my $record = sub {
+        my %entry = @_;
+        $_ = text($_) for values %entry;
+        print {$log} $JSON->encode(\%entry), "\n" or die "Can't write the undo log: $!\n";
+        $log->flush && $log->sync or die "Can't write the undo log: $!\n";
+    };
+
+    my $found = by_id();
+    my ($moved, @problems) = (0);
+    for my $item (@$items) {
+        my ($id, $cat) = @$item{qw(id cat)};
+        next unless defined $id && defined $cat && $IS_CATEGORY{$cat};
+        my $entry = $found->{$id};
+        if (!$entry || -l $entry->{path} || !-f $entry->{path}) {
+            push @problems, 'A file was moved or deleted before it could be sorted';
+            next;
+        }
+        my ($path, $dir, $name) = @$entry{qw(path dir name)};
+
+        my $blocked;
+        for my $folder ("$dir/Sorted", "$dir/Sorted/$cat") {
+            if (-l $folder || (-e $folder && !-d $folder)) { $blocked = "$folder is not a normal folder"; last }
+            next if -d $folder;
+            $record->(made => $folder);
+            mkdir $folder or do { $blocked = "couldn't make $folder: $!"; last };
+        }
+        if ($blocked) { push @problems, text("$name: $blocked"); next }
+
+        my $dest = free_path("$dir/Sorted/$cat", $name);
+        $record->(src => $path, dst => $dest);
+        if (rename $path, $dest) { $moved++ }
+        else                     { push @problems, text("$name: $!") }
+    }
+    close $log;
+    undo() unless $moved;    # clears the empty folders and the log
+    return { moved => $moved, problems => \@problems };
+}
+
+sub undo {
+    my $file = (runs())[-1] or return { restored => 0, problems => [] };
+    my ($restored, $retry, @problems) = (0, 0);
+    for my $entry (reverse read_run($file)) {
+        if ($entry->{made}) {
+            my $dir = $entry->{made};
+            next if -l $dir || !-d $dir;
+            # Finder leaves .DS_Store (window settings) in folders it has shown.
+            opendir my $dh, $dir or next;
+            my @inside = grep { !/^\.\.?$/ } readdir $dh;
+            closedir $dh;
+            unlink "$dir/.DS_Store" if @inside == 1 && $inside[0] eq '.DS_Store';
+            rmdir $dir;    # only succeeds when empty
+            next;
+        }
+        my ($src, $dst) = @$entry{qw(src dst)};
+        my ($dir, $name) = $src =~ m{^(.*)/([^/]+)$}s;
+        if (!taken($dst)) {
+            push @problems, text("$name was moved or deleted after sorting") unless taken($src);
+            next;
+        }
+        my $home = free_path($dir, $name);
+        if (rename $dst, $home) {
+            $restored++;
+            push @problems, text("$name came back as " . ($home =~ m{([^/]+)$}s)[0] . ' because the name was taken')
+                if $home ne $src;
+        }
+        else { $retry = 1; push @problems, text("$name: $!") }
+    }
+    # Keep the log if something is stuck, so undo can be tried again.
+    if (!$retry) { rename $file, "$file.undone" or die "Can't update the undo log: $!\n" }
+    return { restored => $restored, problems => \@problems };
+}
+
+# ---- the page --------------------------------------------------------------
+
+my $PAGE = do { local $/; <DATA> };
+my $TMP  = tempdir('unmess-XXXXXX', TMPDIR => 1);
+open my $random, '<:raw', '/dev/urandom' or die "No random source: $!\n";
+(read($random, my $bytes, 16) // 0) == 16 or die "No random source\n";
+my $TOKEN  = unpack 'H*', $bytes;
+my $server = IO::Socket::INET->new(LocalAddr => '127.0.0.1', LocalPort => 0, Listen => 64)
+    or die "Can't start: $!\n";
+my $PORT = $server->sockport;
+my $MAIN = $$;
+
+sub reply {
+    my ($client, $status, $type, $body) = @_;
+    print {$client} "HTTP/1.1 $status\r\nContent-Type: $type\r\nContent-Length: ", length $body,
+        "\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff",
+        "\r\nX-Frame-Options: DENY\r\nConnection: close\r\n\r\n", $body;
+    return 1;
+}
+
+sub thumbnail {
+    my ($id) = @_;
+    my $entry = by_id()->{$id} or return;
+    my ($path, $name) = @$entry{qw(path name)};
+    return if -l $path || !-f $path;
+    # Quick Look hangs on zip files, and these have nothing to show anyway.
+    my ($ext) = $name =~ /\.([^.]+)$/;
+    $ext = lc($ext // '');
+    my $type = $BY_EXT{$ext} // '';
+    return if $type eq 'Archives' || $type eq 'Installers';
+    # Files that only exist in iCloud would have to be downloaded first.
+    open my $st, '-|', '/usr/bin/stat', '-f', '%f', $path or return;
+    my $flags = <$st> // 0;
+    close $st;
+    return if $flags & 0x40000000;
+    return ('image/svg+xml', text_preview($path)) if (!$type || $ext =~ /^(?:txt|md)$/) && -T $path;
+    my $out = "$TMP/$id";
+    mkdir $out;
+    quiet('/usr/bin/qlmanage', '-t', '-s', '320', '-o', $out, $path) unless -e "$out/$name.png";
+    open my $fh, '<:raw', "$out/$name.png" or return;
+    local $/;
+    return ('image/png', scalar <$fh>);
+}
+
+# Quick Look draws plain text black on black in dark mode, so draw it here.
+sub text_preview {
+    my ($path) = @_;
+    open my $fh, '<:raw', $path or die "Can't read the file: $!\n";
+    read $fh, my $start, 4000;
+    my @lines = split /\r\n|\n|\r/, text($start // '');
+    my ($svg, $y) = ('', 0);
+    for my $line (splice @lines, 0, 9) {
+        $line =~ s/\t/    /g;
+        $line =~ s/[^\x20-\x{D7FF}\x{E000}-\x{FFFD}]//g;
+        $line = substr $line, 0, 40;
+        $line =~ s/&/&amp;/g;
+        $line =~ s/</&lt;/g;
+        $y += 21;
+        $svg .= qq{<text x="12" y="$y" xml:space="preserve">$line</text>};
+    }
+    return encode('UTF-8', '<svg xmlns="http://www.w3.org/2000/svg" width="270" height="200" '
+        . 'font-family="Menlo" font-size="15" fill="#222"><rect width="270" height="200" fill="#fff"/>' . $svg . '</svg>');
+}
+
+sub handle {
+    my ($client) = @_;
+    alarm 5;    # browsers open spare connections and leave them idle
+    my $request = <$client> // return;
+    my ($method, $url) = $request =~ m{^(GET|POST) (\S+) HTTP/} or return;
+    my %header;
+    while (my $line = <$client>) {
+        $line =~ s/\r?\n$//;
+        last if $line eq '';
+        $header{lc $1} = $2 if $line =~ /^([^:]+):\s*(.*)$/;
+    }
+    my $length = $header{'content-length'} || 0;
+    return if $length !~ /^\d+$/ || $length > 5_000_000;
+    my $body = '';
+    read $client, $body, $length if $length;
+    alarm 0;
+
+    # Only the page we opened knows the token, so other sites can't use this.
+    return reply($client, '403 Forbidden', 'text/plain', 'Forbidden')
+        unless ($header{host} // '') eq "127.0.0.1:$PORT" && $url =~ s{^/$TOKEN/}{};
+
+    my $json = sub { reply($client, '200 OK', 'application/json', $JSON->encode($_[0])) };
+    eval {
+        if ($method eq 'GET') {
+            return reply($client, '200 OK', 'text/html; charset=utf-8', $PAGE) if $url eq '';
+            return $json->(scan()) if $url eq 'scan';
+            if ($url =~ m{^thumb/([0-9a-f]{40})$}) {
+                my ($type, $image) = thumbnail($1);
+                return reply($client, '200 OK', $type, $image) if $image;
+            }
+        }
+        else {
+            my $data = $length ? $JSON->decode($body) : {};
+            return $json->(locked(sub { sort_files($data->{items} || []) })) if $url eq 'sort';
+            return $json->(locked(\&undo)) if $url eq 'undo';
+            if ($url eq 'reveal') {
+                my $entry = by_id()->{ $data->{id} // '' };
+                quiet('/usr/bin/open', '-R', $entry->{path}) if $entry;
+                return $json->({});
+            }
+            if ($url eq 'quit') { $json->({}); kill TERM => $MAIN; return 1 }
+        }
+        reply($client, '404 Not Found', 'text/plain', 'Not found');
+    } or do {
+        chomp(my $error = $@ || 'Something went wrong');
+        reply($client, '500 Error', 'application/json', $JSON->encode({ error => text($error) }));
+    };
+}
+
+my $running = 1;
+$SIG{INT} = $SIG{TERM} = sub { $running = 0 };
+$SIG{PIPE} = 'IGNORE';
+$| = 1;
+
+my $address = "http://127.0.0.1:$PORT/$TOKEN/";
+print "\n  Unmess is open in your browser.\n  $address\n\n  Nothing moves until you press Sort. Ctrl-C to quit.\n\n";
+quiet('/usr/bin/open', $address) if $OPEN;
+
+while ($running) {
+    my $client = $server->accept;
+    1 while waitpid(-1, WNOHANG) > 0;
+    next unless $client;
+    my $pid = fork;
+    if (defined $pid && !$pid) {
+        $SIG{INT} = 'IGNORE';    # let a sort finish if Ctrl-C is pressed
+        $SIG{TERM} = 'DEFAULT';
+        close $server;
+        binmode $client;
+        handle($client);
+        close $client;
+        POSIX::_exit(0);
+    }
+    close $client;
+}
+1 while waitpid(-1, 0) > 0;
+remove_tree($TMP);
+print "  Closed. Run it again any time to sort or undo.\n";
+
+__DATA__
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Unmess</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --bg: light-dark(#fff, #1e1e1e);
+  --side: light-dark(#f3f3f2, #282828);
+  --line: light-dark(#dededc, #3c3c3c);
+  --text: light-dark(#1d1d1f, #ececec);
+  --dim: light-dark(#67676b, #a3a3a6);
+  --blue: light-dark(#0064d2, #0a6fe0);
+}
+* { box-sizing: border-box; margin: 0; }
+body { font: 13px/1.4 -apple-system, sans-serif; background: var(--bg); color: var(--text);
+  display: grid; grid-template: minmax(0, 1fr) auto / 210px minmax(0, 1fr); height: 100vh; }
+button, select, input { font: inherit; }
+:focus-visible { outline: 3px solid color-mix(in srgb, var(--blue) 50%, transparent); outline-offset: 1px; }
+nav { background: var(--side); border-right: 1px solid var(--line); padding: 20px 12px; overflow: auto; }
+nav h1 { font-size: 15px; padding: 0 8px 16px; }
+nav h2 { font-size: 11px; font-weight: 600; color: var(--dim); padding: 0 8px 4px; display: flex; justify-content: space-between; }
+nav div + h2 { margin-top: 20px; }
+nav h2 button { border: 0; background: none; padding: 0; color: inherit; font-weight: 400; text-decoration: underline; cursor: pointer; }
+nav label { display: flex; gap: 8px; padding: 5px 8px; align-items: center; }
+nav label span:last-child { margin-left: auto; color: var(--dim); font-variant-numeric: tabular-nums; }
+nav p { color: var(--dim); font-size: 11px; padding: 0 8px 6px 29px; }
+main { overflow: auto; padding: 20px 24px 40px; }
+section { margin-bottom: 28px; }
+section h2 { font-size: 15px; font-weight: 600; padding-bottom: 6px; margin-bottom: 12px; border-bottom: 1px solid var(--line); }
+section h2 span { color: var(--dim); font-weight: 400; margin-left: 6px; }
+.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(136px, 1fr)); gap: 18px 14px; }
+.file { min-width: 0; }
+.pic { display: grid; place-items: center; width: 100%; height: 100px; padding: 0; border: 0; border-radius: 6px;
+  background: var(--side); color: var(--dim); font-weight: 600; overflow: hidden; cursor: pointer; }
+.pic > * { grid-area: 1 / 1; }
+.pic img { max-width: 100%; max-height: 100px; }
+.pic img.ready { background: #fff; }
+.name { margin-top: 6px; overflow: hidden; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.meta { color: var(--dim); font-size: 11px; }
+.file select { width: 100%; margin-top: 4px; font-size: 11px; }
+footer { grid-column: 1 / -1; border-top: 1px solid var(--line); padding: 12px 24px; display: flex; gap: 10px; align-items: center; }
+#status { margin-right: auto; }
+#status ul { padding-left: 18px; color: var(--dim); max-height: 90px; overflow: auto; }
+footer button { padding: 6px 14px; border-radius: 7px; border: 1px solid var(--line); background: var(--bg); color: var(--text); flex: none; }
+footer button:hover { background: var(--side); }
+footer #sort { background: var(--blue); border-color: var(--blue); color: #fff; font-weight: 600; }
+footer button:disabled { opacity: .45; }
+.empty { display: grid; place-items: center; height: 100%; color: var(--dim); font-size: 15px; text-align: center; }
+</style>
+<nav><h1>Unmess</h1><h2>Folders</h2><div id="places"></div>
+  <h2>File types <button id="all"></button></h2><div id="types"></div></nav>
+<main id="main"><p class="empty">Looking through your files…</p></main>
+<footer>
+  <div id="status" role="status"></div>
+  <button id="quit">Quit</button>
+  <button id="undo" hidden>Put back</button>
+  <button id="sort" disabled>Sort</button>
+</footer>
+<script>
+const $ = id => document.getElementById(id);
+const el = (tag, props = {}, ...kids) => { const n = Object.assign(document.createElement(tag), props); n.append(...kids); return n; };
+const plural = n => n === 1 ? '1 file' : n.toLocaleString() + ' files';
+const off = new Set(), offTypes = new Set(), choice = new Map();
+let data, busy = false;
+
+async function call(path, body) {
+  const res = await fetch(path, body && { method: 'POST', body: JSON.stringify(body) });
+  const json = await res.json();
+  if (!res.ok) throw new Error(json.error || 'Something went wrong');
+  return json;
+}
+const size = b => b < 1e3 ? b + ' bytes' : b < 1e6 ? Math.round(b / 1e3) + ' KB' : b < 1e9 ? (b / 1e6).toFixed(1) + ' MB' : (b / 1e9).toFixed(2) + ' GB';
+const day = t => new Date(t * 1000).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
+const inFolders = () => data.places.filter(p => !off.has(p.name)).flatMap(p => p.files);
+const target = f => f.busy ? '' : choice.get(f.id) ?? f.cat;
+const files = () => inFolders().filter(f => !offTypes.has(target(f)));
+const picked = () => files().filter(target);
+
+function card(f) {
+  const dot = f.name.lastIndexOf('.');
+  const ext = dot > 0 ? f.name.slice(dot + 1).toUpperCase().slice(0, 10) : 'FILE';
+  const img = el('img', { loading: 'lazy', alt: '', src: 'thumb/' + f.id });
+  const pic = el('button', { className: 'pic', title: 'Show in Finder', ariaLabel: 'Show ' + f.name + ' in Finder' }, el('span', {}, ext), img);
+  img.onload = () => { img.className = 'ready'; img.previousSibling.remove(); };
+  img.onerror = () => img.remove();
+  pic.onclick = () => call('reveal', { id: f.id }).catch(fail);
+  const node = el('div', { className: 'file' }, pic,
+    el('div', { className: 'name', title: f.name }, f.name),
+    el('div', { className: 'meta' }, `${f.place}, ${size(f.size)}`),
+    el('div', { className: 'meta' }, day(f.mtime)));
+  if (f.busy) node.append(el('div', { className: 'meta' }, 'Still being saved'));
+  else {
+    const pick = el('select', { ariaLabel: 'Folder for ' + f.name }, new Option('Leave it here', ''), ...data.categories.map(c => new Option(c, c)));
+    pick.value = target(f);
+    pick.onchange = () => { choice.set(f.id, pick.value); offTypes.delete(pick.value); draw(); };
+    node.append(pick);
+  }
+  return node;
+}
+
+function draw() {
+  const row = (set, name, count, note) => {
+    const box = el('input', { type: 'checkbox', checked: !set.has(name) && !note, disabled: !!note, id: (set === off ? 'folder ' : 'type ') + name });
+    box.onchange = () => { box.checked ? set.delete(name) : set.add(name); draw(); $(box.id)?.focus(); };
+    return el('label', {}, box, el('span', {}, name), el('span', {}, String(count)));
+  };
+  $('places').replaceChildren(...data.places.flatMap(p =>
+    p.note ? [row(off, p.name, 0, p.note), el('p', {}, p.note)] : [row(off, p.name, p.files.length)]));
+  const count = c => inFolders().filter(f => target(f) === c).length;
+  const types = data.categories.filter(count);
+  $('types').replaceChildren(...types.map(c => row(offTypes, c, count(c))));
+  const anyOn = types.some(c => !offTypes.has(c));
+  $('all').hidden = !types.length;
+  $('all').textContent = anyOn ? 'Clear all' : 'Select all';
+  $('all').onclick = () => { data.categories.forEach(c => anyOn ? offTypes.add(c) : offTypes.delete(c)); draw(); };
+  const groups = [...data.categories, ''].map(c => [c, files().filter(f => target(f) === c)]).filter(g => g[1].length);
+  const top = $('main').scrollTop;
+  $('main').replaceChildren(...groups.map(([cat, list]) => el('section', {},
+    el('h2', {}, cat || 'Staying where they are', el('span', {}, String(list.length))),
+    el('div', { className: 'grid' }, ...list.map(card)))));
+  if (!groups.length) $('main').append(el('p', { className: 'empty' }, inFolders().length ? 'Pick what to sort on the left.' : 'No loose files here.'));
+  $('main').scrollTop = top;
+  buttons();
+}
+function buttons() {
+  const n = data ? picked().length : 0;
+  $('sort').textContent = n ? 'Sort ' + plural(n) : 'Sort';
+  $('sort').disabled = busy || !n;
+  $('undo').hidden = !data?.last;
+  $('undo').disabled = busy;
+  if (data?.last) $('undo').textContent = 'Put back ' + plural(data.last.files);
+}
+function say(message, problems = []) {
+  $('status').replaceChildren(message);
+  if (problems.length) $('status').append(el('ul', {}, ...problems.map(p => el('li', {}, p))));
+}
+const fail = e => say(e instanceof TypeError ? 'Unmess has stopped. Run it again in Terminal.' : e.message);
+async function refresh() { data = await call('scan'); draw(); }
+async function act(work) {
+  busy = true; buttons();
+  try { await work(); await refresh(); } catch (e) { fail(e); }
+  busy = false; buttons();
+}
+$('sort').onclick = () => act(async () => {
+  say('Sorting…');
+  const where = [...new Set(picked().map(f => f.place))].join(', ').replace(/, ([^,]*)$/, ' and $1');
+  const r = await call('sort', { items: picked().map(f => ({ id: f.id, cat: target(f) })) });
+  choice.clear();
+  say(`Sorted ${plural(r.moved)}. They’re in the “Sorted” folder inside ${where}.`, r.problems);
+});
+$('undo').onclick = () => act(async () => {
+  say('Putting files back…');
+  const r = await call('undo', {});
+  say(`Put back ${plural(r.restored)}.`, r.problems);
+});
+$('quit').onclick = async () => {
+  try { await call('quit', {}); } catch {}
+  document.body.replaceChildren(el('p', { className: 'empty', style: 'grid-column:1/-1' }, 'Closed. You can close this tab.'));
+};
+act(async () => say('Files move into a “Sorted” folder in the same place. Nothing is deleted, and you can put them back.'));
+</script>
+</html>
